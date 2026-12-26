@@ -15,16 +15,16 @@
 
 extern char **environ;
 
-#define RJAKFIS_PENIS "RJAKFIS1"
-#define RJAKFIS_PENIS_SIZE 24
+#define RJAKFIS_MAGIC "RJAKFIS1"
+#define RJAKFIS_TRAILER_SIZE 24
 #define RJAKFIS_HANDPRINT INT64_C(0x524A4B46)
 #define RJAKFIS_VERSION 100
-#define RJAKFIS_FLAG_SHITTESTER UINT64_C(1)
+#define RJAKFIS_FLAG_SANDBOX UINT64_C(1)
 
-#define FUCK_SZ 64
-#define MX_K_DEPTH 64
-#define MX_SPC_IO_BYTES (64 * 1024 * 1024)
-#define MX_STEPS_GUARD_COMMENT 10000000
+#define PAGE_SIZE 64
+#define MAX_K_DEPTH 64
+#define MAX_SPACE_IO_BYTES (64 * 1024 * 1024)
+#define MAX_STEPS_GUARD_COMMENT 10000000
 
 static void die_msg(const char *msg) {
     fprintf(stderr, "rjakfis: %s\n", msg);
@@ -104,15 +104,15 @@ static unsigned char *read_file_all(const char *path, size_t *out_len) {
     unsigned char *buf = (unsigned char *)xmalloc(cap + 1);
     for (;;) {
         if (len == cap) {
-            if (cap >= (size_t)MX_SPC_IO_BYTES) {
+            if (cap >= (size_t)MAX_SPACE_IO_BYTES) {
                 free(buf);
                 fclose(fp);
                 errno = EFBIG;
                 return NULL;
             }
-            size_t ncap = cap <= (size_t)MX_SPC_IO_BYTES / 2
+            size_t ncap = cap <= (size_t)MAX_SPACE_IO_BYTES / 2
                           ? cap * 2
-                          : (size_t)MX_SPC_IO_BYTES;
+                          : (size_t)MAX_SPACE_IO_BYTES;
             buf = (unsigned char *)xrealloc(buf, ncap + 1);
             cap = ncap;
         }
@@ -186,30 +186,30 @@ static int64_t ceil_div_i64(int64_t a, int64_t b) {
 
 typedef struct {
     int64_t px, py;
-    uint32_t non_spc;
+    uint32_t non_space;
     uint8_t used;
-    int64_t cells[FUCK_SZ * FUCK_SZ];
-} spcPg;
+    int64_t cells[PAGE_SIZE * PAGE_SIZE];
+} SpacePage;
 
 typedef struct {
-    spcPg *buckets;
+    SpacePage *buckets;
     size_t cap;
     size_t count;
     int has_bounds;
     int bounds_dirty;
-    int64_t min_x, MX_x, min_y, MX_y;
-} spc;
+    int64_t min_x, max_x, min_y, max_y;
+} Space;
 
-static inline int64_t pg_coord(int64_t v) {
-    return (v >= 0) ? (v / FUCK_SZ) : ((v + 1) / FUCK_SZ - 1);
+static inline int64_t page_coord(int64_t v) {
+    return (v >= 0) ? (v / PAGE_SIZE) : ((v + 1) / PAGE_SIZE - 1);
 }
 
-static inline int pg_local(int64_t v) {
-    int r = (int)(v % FUCK_SZ);
-    return r < 0 ? r + FUCK_SZ : r;
+static inline int page_local(int64_t v) {
+    int r = (int)(v % PAGE_SIZE);
+    return r < 0 ? r + PAGE_SIZE : r;
 }
 
-static uint64_t hash_pg(int64_t px, int64_t py) {
+static uint64_t hash_page(int64_t px, int64_t py) {
     uint64_t h = (uint64_t)px * UINT64_C(0x9E3779B97F4A7C15) ^
                  ((uint64_t)py * UINT64_C(0xBF58476D1CE4E5B9));
     h ^= h >> 30;
@@ -218,23 +218,23 @@ static uint64_t hash_pg(int64_t px, int64_t py) {
     return h;
 }
 
-static void spc_in(spc *s) {
+static void space_init(Space *s) {
     memset(s, 0, sizeof(*s));
     s->cap = 64;
-    s->buckets = (spcPg *)xcalloc(s->cap, sizeof(spcPg));
+    s->buckets = (SpacePage *)xcalloc(s->cap, sizeof(SpacePage));
 }
 
-static void spc_fr(spc *s) {
+static void space_free(Space *s) {
     free(s->buckets);
     memset(s, 0, sizeof(*s));
 }
 
-static void spc_rehash(spc *s, size_t new_cap) {
-    spcPg *nb = (spcPg *)xcalloc(new_cap, sizeof(spcPg));
+static void space_rehash(Space *s, size_t new_cap) {
+    SpacePage *nb = (SpacePage *)xcalloc(new_cap, sizeof(SpacePage));
     size_t mask = new_cap - 1;
     for (size_t i = 0; i < s->cap; i++) {
         if (!s->buckets[i].used) continue;
-        size_t idx = (size_t)(hash_pg(s->buckets[i].px, s->buckets[i].py) & mask);
+        size_t idx = (size_t)(hash_page(s->buckets[i].px, s->buckets[i].py) & mask);
         while (nb[idx].used) idx = (idx + 1) & mask;
         nb[idx] = s->buckets[i];
     }
@@ -243,31 +243,31 @@ static void spc_rehash(spc *s, size_t new_cap) {
     s->cap = new_cap;
 }
 
-static spcPg *spc_fnd_pg(const spc *s, int64_t px, int64_t py) {
+static SpacePage *space_find_page(const Space *s, int64_t px, int64_t py) {
     size_t mask = s->cap - 1;
-    size_t idx = (size_t)(hash_pg(px, py) & mask);
+    size_t idx = (size_t)(hash_page(px, py) & mask);
     for (;;) {
-        spcPg *p = &s->buckets[idx];
+        SpacePage *p = &s->buckets[idx];
         if (!p->used) return NULL;
         if (p->px == px && p->py == py) return p;
         idx = (idx + 1) & mask;
     }
 }
 
-static spcPg *spc_get_or_create_pg(spc *s, int64_t px, int64_t py) {
+static SpacePage *space_get_or_create_page(Space *s, int64_t px, int64_t py) {
     if ((s->count + 1) * 10 >= s->cap * 7) {
-        spc_rehash(s, s->cap * 2);
+        space_rehash(s, s->cap * 2);
     }
     size_t mask = s->cap - 1;
-    size_t idx = (size_t)(hash_pg(px, py) & mask);
+    size_t idx = (size_t)(hash_page(px, py) & mask);
     for (;;) {
-        spcPg *p = &s->buckets[idx];
+        SpacePage *p = &s->buckets[idx];
         if (!p->used) {
             p->px = px;
             p->py = py;
-            p->non_spc = 0;
+            p->non_space = 0;
             p->used = 1;
-            for (int i = 0; i < FUCK_SZ * FUCK_SZ; i++) p->cells[i] = 32;
+            for (int i = 0; i < PAGE_SIZE * PAGE_SIZE; i++) p->cells[i] = 32;
             s->count++;
             return p;
         }
@@ -276,58 +276,58 @@ static spcPg *spc_get_or_create_pg(spc *s, int64_t px, int64_t py) {
     }
 }
 
-static inline int64_t spc_get(const spc *s, int64_t x, int64_t y) {
-    int64_t px = pg_coord(x), py = pg_coord(y);
-    spcPg *p = spc_fnd_pg(s, px, py);
+static inline int64_t space_get(const Space *s, int64_t x, int64_t y) {
+    int64_t px = page_coord(x), py = page_coord(y);
+    SpacePage *p = space_find_page(s, px, py);
     if (!p) return 32;
-    return p->cells[pg_local(y) * FUCK_SZ + pg_local(x)];
+    return p->cells[page_local(y) * PAGE_SIZE + page_local(x)];
 }
 
-static void spc_put(spc *s, int64_t x, int64_t y, int64_t val) {
-    int64_t px = pg_coord(x), py = pg_coord(y);
+static void space_put(Space *s, int64_t x, int64_t y, int64_t val) {
+    int64_t px = page_coord(x), py = page_coord(y);
     if (val == 32) {
-        spcPg *p = spc_fnd_pg(s, px, py);
+        SpacePage *p = space_find_page(s, px, py);
         if (!p) return;
-        int off = pg_local(y) * FUCK_SZ + pg_local(x);
+        int off = page_local(y) * PAGE_SIZE + page_local(x);
         if (p->cells[off] != 32) {
             p->cells[off] = 32;
-            p->non_spc--;
+            p->non_space--;
             if (s->has_bounds &&
-                (x == s->min_x || x == s->MX_x || y == s->min_y || y == s->MX_y)) {
+                (x == s->min_x || x == s->max_x || y == s->min_y || y == s->max_y)) {
                 s->bounds_dirty = 1;
             }
         }
         return;
     }
-    spcPg *p = spc_get_or_create_pg(s, px, py);
-    int off = pg_local(y) * FUCK_SZ + pg_local(x);
-    if (p->cells[off] == 32) p->non_spc++;
+    SpacePage *p = space_get_or_create_page(s, px, py);
+    int off = page_local(y) * PAGE_SIZE + page_local(x);
+    if (p->cells[off] == 32) p->non_space++;
     p->cells[off] = val;
     if (!s->has_bounds) {
         s->has_bounds = 1;
         s->bounds_dirty = 0;
-        s->min_x = s->MX_x = x;
-        s->min_y = s->MX_y = y;
+        s->min_x = s->max_x = x;
+        s->min_y = s->max_y = y;
     } else {
         if (x < s->min_x) s->min_x = x;
-        if (x > s->MX_x) s->MX_x = x;
+        if (x > s->max_x) s->max_x = x;
         if (y < s->min_y) s->min_y = y;
-        if (y > s->MX_y) s->MX_y = y;
+        if (y > s->max_y) s->max_y = y;
     }
 }
 
-static void spcupd_bdsm(spc *s) {
+static void space_update_bounds(Space *s) {
     if (!s->bounds_dirty) return;
     int found = 0;
     int64_t mnx = 0, mxx = 0, mny = 0, mxy = 0;
     for (size_t i = 0; i < s->cap; i++) {
-        spcPg *p = &s->buckets[i];
-        if (!p->used || p->non_spc == 0) continue;
-        int64_t bx = p->px * FUCK_SZ;
-        int64_t by = p->py * FUCK_SZ;
-        for (int ly = 0; ly < FUCK_SZ; ly++) {
-            for (int lx = 0; lx < FUCK_SZ; lx++) {
-                if (p->cells[ly * FUCK_SZ + lx] != 32) {
+        SpacePage *p = &s->buckets[i];
+        if (!p->used || p->non_space == 0) continue;
+        int64_t bx = p->px * PAGE_SIZE;
+        int64_t by = p->py * PAGE_SIZE;
+        for (int ly = 0; ly < PAGE_SIZE; ly++) {
+            for (int lx = 0; lx < PAGE_SIZE; lx++) {
+                if (p->cells[ly * PAGE_SIZE + lx] != 32) {
                     int64_t x = bx + lx;
                     int64_t y = by + ly;
                     if (!found) {
@@ -346,11 +346,11 @@ static void spcupd_bdsm(spc *s) {
     }
     s->has_bounds = found;
     s->bounds_dirty = 0;
-    s->min_x = mnx; s->MX_x = mxx;
-    s->min_y = mny; s->MX_y = mxy;
+    s->min_x = mnx; s->max_x = mxx;
+    s->min_y = mny; s->max_y = mxy;
 }
 
-static void spc_load_program(spc *s, const unsigned char *data, size_t len) {
+static void space_load_program(Space *s, const unsigned char *data, size_t len) {
     int64_t x = 0, y = 0;
     for (size_t i = 0; i < len; i++) {
         unsigned char b = data[i];
@@ -360,7 +360,7 @@ static void spc_load_program(spc *s, const unsigned char *data, size_t len) {
         } else if (b == '\r') {
         } else if (b == '\f') {
         } else {
-            spc_put(s, x++, y, (int64_t)b);
+            space_put(s, x++, y, (int64_t)b);
         }
     }
 }
@@ -463,7 +463,7 @@ struct IP {
     int64_t dx, dy;
     int64_t ox, oy;
     int string_mode;
-    int last_was_spc;
+    int last_was_space;
     Stack *stacks;
     size_t stack_count;
     size_t stack_cap;
@@ -475,7 +475,7 @@ typedef struct {
 } RefCell;
 
 struct VM {
-    spc spc;
+    Space space;
     IP *ips;
     size_t ip_count;
     size_t ip_cap;
@@ -539,7 +539,7 @@ static void ip_clone(IP *dst, const IP *src, int64_t new_id) {
     dst->dx = src->dx; dst->dy = src->dy;
     dst->ox = src->ox; dst->oy = src->oy;
     dst->string_mode = src->string_mode;
-    dst->last_was_spc = src->last_was_spc;
+    dst->last_was_space = src->last_was_space;
     dst->stack_count = src->stack_count;
     dst->stack_cap = src->stack_count;
     dst->stacks = (Stack *)xcalloc(dst->stack_cap, sizeof(Stack));
@@ -645,7 +645,7 @@ static void fp_refc_D(VM *vm, IP *ip) {
     ip_push(ip, vm->refs[id - 1].y);
 }
 
-static ssize_t hrti_fnd(const VM *vm, int64_t ip_id) {
+static ssize_t hrti_find(const VM *vm, int64_t ip_id) {
     for (size_t i = 0; i < vm->hrti_cnt; i++) {
         if (vm->hrti_ids[i] == ip_id) return (ssize_t)i;
     }
@@ -655,7 +655,7 @@ static void fp_hrti_G(VM *vm, IP *ip) { (void)vm; ip_push(ip, 1);  }
 static void fp_hrti_M(VM *vm, IP *ip) {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) { ip_reflect(ip); return; }
-    ssize_t idx = hrti_fnd(vm, ip->id);
+    ssize_t idx = hrti_find(vm, ip->id);
     if (idx < 0) {
         if (vm->hrti_cnt == vm->hrti_cap) {
             size_t ncap = vm->hrti_cap ? vm->hrti_cap * 2 : 8;
@@ -669,7 +669,7 @@ static void fp_hrti_M(VM *vm, IP *ip) {
     vm->hrti_tbl[idx] = now;
 }
 static void fp_hrti_T(VM *vm, IP *ip) {
-    ssize_t idx = hrti_fnd(vm, ip->id);
+    ssize_t idx = hrti_find(vm, ip->id);
     if (idx < 0) { ip_reflect(ip); return; }
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) { ip_reflect(ip); return; }
@@ -678,7 +678,7 @@ static void fp_hrti_T(VM *vm, IP *ip) {
     ip_push(ip, us);
 }
 static void fp_hrti_E(VM *vm, IP *ip) {
-    ssize_t idx = hrti_fnd(vm, ip->id);
+    ssize_t idx = hrti_find(vm, ip->id);
     if (idx >= 0) {
         for (size_t j = (size_t)idx; j + 1 < vm->hrti_cnt; j++) {
             vm->hrti_ids[j] = vm->hrti_ids[j + 1];
@@ -740,12 +740,12 @@ static const FpDef *fp_lookup(uint32_t id) {
     return NULL;
 }
 
-static void ip_wrap_if_outside(spc *s, IP *ip) {
+static void ip_wrap_if_outside(Space *s, IP *ip) {
     if (!s->has_bounds) return;
-    if (s->bounds_dirty) spcupd_bdsm(s);
+    if (s->bounds_dirty) space_update_bounds(s);
     if (!s->has_bounds) return;
-    if (ip->x >= s->min_x && ip->x <= s->MX_x &&
-        ip->y >= s->min_y && ip->y <= s->MX_y) {
+    if (ip->x >= s->min_x && ip->x <= s->max_x &&
+        ip->y >= s->min_y && ip->y <= s->max_y) {
         return;
     }
     if (ip->dx == 0 && ip->dy == 0) return;
@@ -754,34 +754,34 @@ static void ip_wrap_if_outside(spc *s, IP *ip) {
     int64_t k_lo = 0, k_hi = 0;
 
     if (ip->dx > 0) {
-        int64_t lo = ceil_div_i64(ip->x - s->MX_x, ip->dx);
+        int64_t lo = ceil_div_i64(ip->x - s->max_x, ip->dx);
         int64_t hi = floor_div_i64(ip->x - s->min_x, ip->dx);
         k_lo = lo; k_hi = hi; have_range = 1;
     } else if (ip->dx < 0) {
         int64_t adx = -ip->dx;
         int64_t lo = ceil_div_i64(s->min_x - ip->x, adx);
-        int64_t hi = floor_div_i64(s->MX_x - ip->x, adx);
+        int64_t hi = floor_div_i64(s->max_x - ip->x, adx);
         k_lo = lo; k_hi = hi; have_range = 1;
-    } else if (ip->x < s->min_x || ip->x > s->MX_x) {
-        int64_t w = s->MX_x - s->min_x + 1;
+    } else if (ip->x < s->min_x || ip->x > s->max_x) {
+        int64_t w = s->max_x - s->min_x + 1;
         int64_t r = (ip->x - s->min_x) % w;
         if (r < 0) r += w;
         ip->x = s->min_x + r;
     }
 
     if (ip->dy > 0) {
-        int64_t lo = ceil_div_i64(ip->y - s->MX_y, ip->dy);
+        int64_t lo = ceil_div_i64(ip->y - s->max_y, ip->dy);
         int64_t hi = floor_div_i64(ip->y - s->min_y, ip->dy);
         if (!have_range) { k_lo = lo; k_hi = hi; have_range = 1; }
         else { if (lo > k_lo) k_lo = lo; if (hi < k_hi) k_hi = hi; }
     } else if (ip->dy < 0) {
         int64_t ady = -ip->dy;
         int64_t lo = ceil_div_i64(s->min_y - ip->y, ady);
-        int64_t hi = floor_div_i64(s->MX_y - ip->y, ady);
+        int64_t hi = floor_div_i64(s->max_y - ip->y, ady);
         if (!have_range) { k_lo = lo; k_hi = hi; have_range = 1; }
         else { if (lo > k_lo) k_lo = lo; if (hi < k_hi) k_hi = hi; }
-    } else if (ip->y < s->min_y || ip->y > s->MX_y) {
-        int64_t h = s->MX_y - s->min_y + 1;
+    } else if (ip->y < s->min_y || ip->y > s->max_y) {
+        int64_t h = s->max_y - s->min_y + 1;
         int64_t r = (ip->y - s->min_y) % h;
         if (r < 0) r += h;
         ip->y = s->min_y + r;
@@ -791,8 +791,8 @@ static void ip_wrap_if_outside(spc *s, IP *ip) {
         ip->x -= k_hi * ip->dx;
         ip->y -= k_hi * ip->dy;
     } else if (have_range) {
-        int64_t w = s->MX_x - s->min_x + 1;
-        int64_t h = s->MX_y - s->min_y + 1;
+        int64_t w = s->max_x - s->min_x + 1;
+        int64_t h = s->max_y - s->min_y + 1;
         int64_t rx = (ip->x - s->min_x) % w; if (rx < 0) rx += w;
         int64_t ry = (ip->y - s->min_y) % h; if (ry < 0) ry += h;
         ip->x = s->min_x + rx;
@@ -800,31 +800,31 @@ static void ip_wrap_if_outside(spc *s, IP *ip) {
     }
 }
 
-static void ip_step_raw(spc *s, IP *ip) {
+static void ip_step_raw(Space *s, IP *ip) {
     ip->x += ip->dx;
     ip->y += ip->dy;
     ip_wrap_if_outside(s, ip);
 }
 
-static void ip_jump_n(spc *s, IP *ip, int64_t n) {
+static void ip_jump_n(Space *s, IP *ip, int64_t n) {
     if (n == 0) return;
     if (!s->has_bounds) {
         ip->x += n * ip->dx;
         ip->y += n * ip->dy;
         return;
     }
-    if (s->bounds_dirty) spcupd_bdsm(s);
+    if (s->bounds_dirty) space_update_bounds(s);
     if (!s->has_bounds) return;
 
     int64_t d = n;
     int64_t dx = ip->dx, dy = ip->dy;
 
     if (dx != 0 && dy == 0) {
-        int64_t w = s->MX_x - s->min_x + 1;
+        int64_t w = s->max_x - s->min_x + 1;
         int64_t abs_dx = dx > 0 ? dx : -dx;
         int64_t step_mod = (d % w);
         ip->x += step_mod * dx;
-        if (abs_dx == 1 && (ip->x < s->min_x || ip->x > s->MX_x)) {
+        if (abs_dx == 1 && (ip->x < s->min_x || ip->x > s->max_x)) {
             int64_t rx = (ip->x - s->min_x) % w;
             if (rx < 0) rx += w;
             ip->x = s->min_x + rx;
@@ -834,11 +834,11 @@ static void ip_jump_n(spc *s, IP *ip, int64_t n) {
         return;
     }
     if (dy != 0 && dx == 0) {
-        int64_t h = s->MX_y - s->min_y + 1;
+        int64_t h = s->max_y - s->min_y + 1;
         int64_t abs_dy = dy > 0 ? dy : -dy;
         int64_t step_mod = (d % h);
         ip->y += step_mod * dy;
-        if (abs_dy == 1 && (ip->y < s->min_y || ip->y > s->MX_y)) {
+        if (abs_dy == 1 && (ip->y < s->min_y || ip->y > s->max_y)) {
             int64_t ry = (ip->y - s->min_y) % h;
             if (ry < 0) ry += h;
             ip->y = s->min_y + ry;
@@ -852,16 +852,16 @@ static void ip_jump_n(spc *s, IP *ip, int64_t n) {
     ip_wrap_if_outside(s, ip);
 }
 
-static int ip_skip_ws_and_comments(spc *s, IP *ip) {
+static int ip_skip_ws_and_comments(Space *s, IP *ip) {
     if (ip->string_mode) return 0;
     int64_t start_x = ip->x, start_y = ip->y;
     int64_t guard = 0;
     for (;;) {
-        int64_t c = spc_get(s, ip->x, ip->y);
+        int64_t c = space_get(s, ip->x, ip->y);
         if (c == 32) {
             ip_step_raw(s, ip);
             if (ip->x == start_x && ip->y == start_y) {
-                fprintf(stderr, "rjakfis: infinite whitespc/comment loop at (%lld, %lld)\n",
+                fprintf(stderr, "rjakfis: infinite whitespace/comment loop at (%lld, %lld)\n",
                         (long long)start_x, (long long)start_y);
                 return -1;
             }
@@ -874,26 +874,26 @@ static int ip_skip_ws_and_comments(spc *s, IP *ip) {
                             (long long)cx, (long long)cy);
                     return -1;
                 }
-                if (spc_get(s, ip->x, ip->y) == ';') {
+                if (space_get(s, ip->x, ip->y) == ';') {
                     ip_step_raw(s, ip);
                     break;
                 }
-                if (++guard > MX_STEPS_GUARD_COMMENT) {
+                if (++guard > MAX_STEPS_GUARD_COMMENT) {
                     fprintf(stderr, "rjakfis: unclosed ';' comment at (%lld, %lld)\n",
                             (long long)cx, (long long)cy);
                     return -1;
                 }
             }
             if (ip->x == start_x && ip->y == start_y) {
-                fprintf(stderr, "rjakfis: infinite whitespc/comment loop at (%lld, %lld)\n",
+                fprintf(stderr, "rjakfis: infinite whitespace/comment loop at (%lld, %lld)\n",
                         (long long)start_x, (long long)start_y);
                 return -1;
             }
         } else {
             return 0;
         }
-        if (++guard > MX_STEPS_GUARD_COMMENT) {
-            fprintf(stderr, "rjakfis: infinite whitespc/comment loop at (%lld, %lld)\n",
+        if (++guard > MAX_STEPS_GUARD_COMMENT) {
+            fprintf(stderr, "rjakfis: infinite whitespace/comment loop at (%lld, %lld)\n",
                     (long long)start_x, (long long)start_y);
             return -1;
         }
@@ -944,7 +944,7 @@ static int read_int_stdin(int64_t *out) {
     return 1;
 }
 
-static int write_file_rect(const spc *s, const char *fname,
+static int write_file_rect(const Space *s, const char *fname,
                            int64_t vx, int64_t vy,
                            int64_t sx, int64_t sy, int64_t flags) {
     if (sx < 0 || sy < 0) return -1;
@@ -970,7 +970,7 @@ static int write_file_rect(const spc *s, const char *fname,
                 cap = ncap;
             }
             for (int64_t col = 0; col < sx; col++) {
-                out[len++] = (char)(spc_get(s, vx + col, vy + r) & 0xFF);
+                out[len++] = (char)(space_get(s, vx + col, vy + r) & 0xFF);
             }
             while (len > row_start && out[len - 1] == ' ') len--;
             if (len > row_start) {
@@ -990,7 +990,7 @@ static int write_file_rect(const spc *s, const char *fname,
         char *row = (char *)xmalloc(row_cap);
         for (int64_t r = 0; r < sy; r++) {
             for (int64_t col = 0; col < sx; col++) {
-                row[col] = (char)(spc_get(s, vx + col, vy + r) & 0xFF);
+                row[col] = (char)(space_get(s, vx + col, vy + r) & 0xFF);
             }
             if (sx > 0 && fwrite(row, 1, (size_t)sx, fp) != (size_t)sx) {
                 err = -1;
@@ -1013,7 +1013,7 @@ typedef struct {
     size_t cap;
 } I64Vec;
 
-static void vecps(I64Vec *v, int64_t x) {
+static void vec_push(I64Vec *v, int64_t x) {
     if (v->len == v->cap) {
         size_t ncap = v->cap ? v->cap * 2 : 64;
         v->data = (int64_t *)xrealloc(v->data, ncap * sizeof(int64_t));
@@ -1022,57 +1022,57 @@ static void vecps(I64Vec *v, int64_t x) {
     v->data[v->len++] = x;
 }
 
-static void vecps_cstr_forward(I64Vec *v, const char *s) {
+static void vec_push_cstr_forward(I64Vec *v, const char *s) {
     for (size_t i = 0; s[i] != '\0'; i++) {
-        vecps(v, (unsigned char)s[i]);
+        vec_push(v, (unsigned char)s[i]);
     }
-    vecps(v, 0);
+    vec_push(v, 0);
 }
 
-static void st_sysif(VM *vm, IP *ip) {
+static void exec_sysinfo(VM *vm, IP *ip) {
     int64_t arg = ip_pop(ip);
     I64Vec v = {NULL, 0, 0};
 
-    if (vm->spc.bounds_dirty) spcupd_bdsm(&vm->spc);
+    if (vm->space.bounds_dirty) space_update_bounds(&vm->space);
 
     int64_t flags = 0x01 | 0x10;
     if (!vm->sandbox) flags |= (0x02 | 0x04 | 0x08);
-    vecps(&v, flags);
+    vec_push(&v, flags);
 
-    vecps(&v, (int64_t)sizeof(int64_t));
+    vec_push(&v, (int64_t)sizeof(int64_t));
 
-    vecps(&v, RJAKFIS_HANDPRINT);
+    vec_push(&v, RJAKFIS_HANDPRINT);
 
-    vecps(&v, RJAKFIS_VERSION);
+    vec_push(&v, RJAKFIS_VERSION);
 
-    vecps(&v, 1);
+    vec_push(&v, 1);
 
-    vecps(&v, '/');
+    vec_push(&v, '/');
 
-    vecps(&v, 2);
+    vec_push(&v, 2);
 
-    vecps(&v, ip->id);
+    vec_push(&v, ip->id);
 
-    vecps(&v, 0);
+    vec_push(&v, 0);
 
-    vecps(&v, ip->x);
-    vecps(&v, ip->y);
+    vec_push(&v, ip->x);
+    vec_push(&v, ip->y);
 
-    vecps(&v, ip->dx);
-    vecps(&v, ip->dy);
+    vec_push(&v, ip->dx);
+    vec_push(&v, ip->dy);
 
-    vecps(&v, ip->ox);
-    vecps(&v, ip->oy);
+    vec_push(&v, ip->ox);
+    vec_push(&v, ip->oy);
 
-    int64_t mnx = vm->spc.has_bounds ? vm->spc.min_x : 0;
-    int64_t mny = vm->spc.has_bounds ? vm->spc.min_y : 0;
-    int64_t szx = vm->spc.has_bounds ? (vm->spc.MX_x - vm->spc.min_x) : 0;
-    int64_t szy = vm->spc.has_bounds ? (vm->spc.MX_y - vm->spc.min_y) : 0;
-    vecps(&v, mnx);
-    vecps(&v, mny);
+    int64_t mnx = vm->space.has_bounds ? vm->space.min_x : 0;
+    int64_t mny = vm->space.has_bounds ? vm->space.min_y : 0;
+    int64_t szx = vm->space.has_bounds ? (vm->space.max_x - vm->space.min_x) : 0;
+    int64_t szy = vm->space.has_bounds ? (vm->space.max_y - vm->space.min_y) : 0;
+    vec_push(&v, mnx);
+    vec_push(&v, mny);
 
-    vecps(&v, szx);
-    vecps(&v, szy);
+    vec_push(&v, szx);
+    vec_push(&v, szy);
 
     time_t now = time(NULL);
     struct tm *tm = localtime(&now);
@@ -1082,27 +1082,27 @@ static void st_sysif(VM *vm, IP *ip) {
     int64_t tval = tm ? (((int64_t)tm->tm_hour << 16) |
                          ((int64_t)tm->tm_min << 8) |
                          (int64_t)tm->tm_sec) : 0;
-    vecps(&v, dval);
+    vec_push(&v, dval);
 
-    vecps(&v, tval);
+    vec_push(&v, tval);
 
-    vecps(&v, (int64_t)ip->stack_count);
+    vec_push(&v, (int64_t)ip->stack_count);
 
     for (size_t i = ip->stack_count; i > 0; i--) {
-        vecps(&v, (int64_t)ip->stacks[i - 1].sp);
+        vec_push(&v, (int64_t)ip->stacks[i - 1].sp);
     }
 
     for (int i = 0; i < vm->argc; i++) {
-        vecps_cstr_forward(&v, vm->argv[i]);
+        vec_push_cstr_forward(&v, vm->argv[i]);
     }
-    vecps(&v, 0);
+    vec_push(&v, 0);
 
     if (environ) {
         for (size_t i = 0; environ[i] != NULL; i++) {
-            vecps_cstr_forward(&v, environ[i]);
+            vec_push_cstr_forward(&v, environ[i]);
         }
     }
-    vecps(&v, 0);
+    vec_push(&v, 0);
 
     if (arg <= 0) {
         for (size_t i = v.len; i > 0; i--) {
@@ -1124,7 +1124,7 @@ static void st_sysif(VM *vm, IP *ip) {
 
 static void vm_init(VM *vm, int sandbox, int argc, char **argv) {
     memset(vm, 0, sizeof(*vm));
-    spc_in(&vm->spc);
+    space_init(&vm->space);
     vm->ip_cap = 8;
     vm->ips = (IP *)xcalloc(vm->ip_cap, sizeof(IP));
     vm->ip_count = 1;
@@ -1138,7 +1138,7 @@ static void vm_init(VM *vm, int sandbox, int argc, char **argv) {
 static void vm_free(VM *vm) {
     for (size_t i = 0; i < vm->ip_count; i++) ip_free(&vm->ips[i]);
     free(vm->ips);
-    spc_fr(&vm->spc);
+    space_free(&vm->space);
     free(vm->hrti_tbl);
     free(vm->hrti_ids);
     free(vm->refs);
@@ -1168,8 +1168,8 @@ static void vm_spawn_child(VM *vm, size_t parent_idx, int step_parent) {
     IP *child = &vm->ips[parent_idx];
     ip_clone(child, parent, vm->next_ip_id++);
     ip_reflect(child);
-    ip_step_raw(&vm->spc, child);
-    if (step_parent) ip_step_raw(&vm->spc, parent);
+    ip_step_raw(&vm->space, child);
+    if (step_parent) ip_step_raw(&vm->space, parent);
 }
 
 static int exec_opcode(VM *vm, size_t ip_idx, int64_t c, int k_depth) {
@@ -1235,15 +1235,15 @@ static int exec_opcode(VM *vm, size_t ip_idx, int64_t c, int k_depth) {
         ip->dx = dx; ip->dy = dy;
         return 0;
     }
-    case '"': ip->string_mode = 1; ip->last_was_spc = 0; return 0;
+    case '"': ip->string_mode = 1; ip->last_was_space = 0; return 0;
     case '\'':
-        ip_step_raw(&vm->spc, ip);
-        ip_push(ip, spc_get(&vm->spc, ip->x, ip->y));
+        ip_step_raw(&vm->space, ip);
+        ip_push(ip, space_get(&vm->space, ip->x, ip->y));
         return 0;
     case 's': {
         int64_t val = ip_pop(ip);
-        ip_step_raw(&vm->spc, ip);
-        spc_put(&vm->spc, ip->x, ip->y, val);
+        ip_step_raw(&vm->space, ip);
+        space_put(&vm->space, ip->x, ip->y, val);
         return 0;
     }
     case ':': { int64_t v = ip_pop(ip); ip_push(ip, v); ip_push(ip, v); return 0; }
@@ -1252,24 +1252,24 @@ static int exec_opcode(VM *vm, size_t ip_idx, int64_t c, int k_depth) {
     case 'n': ip_toss(ip)->sp = 0; return 0;
     case '.': { int64_t v = ip_pop(ip); printf("%lld ", (long long)v); return 0; }
     case ',': putchar((unsigned char)(ip_pop(ip) & 0xFF)); return 0;
-    case '#': ip_step_raw(&vm->spc, ip); return 0;
+    case '#': ip_step_raw(&vm->space, ip); return 0;
     case 'j': {
         int64_t n = ip_pop(ip);
-        ip_jump_n(&vm->spc, ip, n);
+        ip_jump_n(&vm->space, ip, n);
         return 0;
     }
     case ';': {
         int64_t cx = ip->x, cy = ip->y;
         int64_t guard = 0;
         for (;;) {
-            ip_step_raw(&vm->spc, ip);
+            ip_step_raw(&vm->space, ip);
             if (ip->x == cx && ip->y == cy) {
                 fprintf(stderr, "rjakfis: unclosed ';' comment at (%lld, %lld)\n",
                         (long long)cx, (long long)cy);
                 return -1;
             }
-            if (spc_get(&vm->spc, ip->x, ip->y) == ';') break;
-            if (++guard > MX_STEPS_GUARD_COMMENT) {
+            if (space_get(&vm->space, ip->x, ip->y) == ';') break;
+            if (++guard > MAX_STEPS_GUARD_COMMENT) {
                 fprintf(stderr, "rjakfis: unclosed ';' comment at (%lld, %lld)\n",
                         (long long)cx, (long long)cy);
                 return -1;
@@ -1280,14 +1280,14 @@ static int exec_opcode(VM *vm, size_t ip_idx, int64_t c, int k_depth) {
     case 'g': {
         int64_t gy = ip_pop(ip) + ip->oy;
         int64_t gx = ip_pop(ip) + ip->ox;
-        ip_push(ip, spc_get(&vm->spc, gx, gy));
+        ip_push(ip, space_get(&vm->space, gx, gy));
         return 0;
     }
     case 'p': {
         int64_t py = ip_pop(ip) + ip->oy;
         int64_t px = ip_pop(ip) + ip->ox;
         int64_t val = ip_pop(ip);
-        spc_put(&vm->spc, px, py, val);
+        space_put(&vm->space, px, py, val);
         return 0;
     }
     case '{': {
@@ -1317,7 +1317,7 @@ static int exec_opcode(VM *vm, size_t ip_idx, int64_t c, int k_depth) {
         stack_push(old_toss, ip->oy);
         ip->stack_count++;
         int64_t svx = ip->x, svy = ip->y;
-        ip_step_raw(&vm->spc, ip);
+        ip_step_raw(&vm->space, ip);
         ip->ox = ip->x;
         ip->oy = ip->y;
         ip->x = svx;
@@ -1367,8 +1367,8 @@ static int exec_opcode(VM *vm, size_t ip_idx, int64_t c, int k_depth) {
         return 0;
     }
     case 'k': {
-        if (k_depth >= MX_K_DEPTH) {
-            fprintf(stderr, "rjakfis: MX 'k' recursion depth exceeded\n");
+        if (k_depth >= MAX_K_DEPTH) {
+            fprintf(stderr, "rjakfis: max 'k' recursion depth exceeded\n");
             return -1;
         }
         int64_t n = ip_pop(ip);
@@ -1377,10 +1377,10 @@ static int exec_opcode(VM *vm, size_t ip_idx, int64_t c, int k_depth) {
             return 0;
         }
         int64_t orig_x = ip->x, orig_y = ip->y;
-        ip_step_raw(&vm->spc, ip);
-        if (ip_skip_ws_and_comments(&vm->spc, ip) != 0) return -1;
+        ip_step_raw(&vm->space, ip);
+        if (ip_skip_ws_and_comments(&vm->space, ip) != 0) return -1;
         int64_t nx = ip->x, ny = ip->y;
-        int64_t op = spc_get(&vm->spc, nx, ny);
+        int64_t op = space_get(&vm->space, nx, ny);
         if (n == 0) {
             return 0;
         }
@@ -1394,7 +1394,7 @@ static int exec_opcode(VM *vm, size_t ip_idx, int64_t c, int k_depth) {
             ip = &vm->ips[ip_idx + (size_t)n];
             ip->x = nx;
             ip->y = ny;
-            ip_step_raw(&vm->spc, ip);
+            ip_step_raw(&vm->space, ip);
             return 2;
         }
         for (int64_t i = 0; i < n; i++) {
@@ -1453,7 +1453,7 @@ static int exec_opcode(VM *vm, size_t ip_idx, int64_t c, int k_depth) {
         return 0;
     }
     case 'y':
-        st_sysif(vm, ip);
+        exec_sysinfo(vm, ip);
         return 0;
     case '~': {
         fflush(stdout);
@@ -1500,7 +1500,7 @@ static int exec_opcode(VM *vm, size_t ip_idx, int64_t c, int k_depth) {
         int64_t sx = 0, sy = 0;
         if (flags & 1) {
             for (size_t k = 0; k < len; k++) {
-                spc_put(&vm->spc, vx + (int64_t)k, vy, data[k]);
+                space_put(&vm->space, vx + (int64_t)k, vy, data[k]);
             }
             sx = (int64_t)len;
             sy = len > 0 ? 1 : 0;
@@ -1511,7 +1511,7 @@ static int exec_opcode(VM *vm, size_t ip_idx, int64_t c, int k_depth) {
                 if (b == 10) { py++; px = vx; }
                 else if (b == 13) {}
                 else {
-                    spc_put(&vm->spc, px++, py, b);
+                    space_put(&vm->space, px++, py, b);
                     if (px > mx) mx = px;
                 }
             }
@@ -1537,7 +1537,7 @@ static int exec_opcode(VM *vm, size_t ip_idx, int64_t c, int k_depth) {
             ip_reflect(ip);
             return 0;
         }
-        int rc = write_file_rect(&vm->spc, fname, vx, vy, sx, sy, flags);
+        int rc = write_file_rect(&vm->space, fname, vx, vy, sx, sy, flags);
         free(fname);
         if (rc != 0) ip_reflect(ip);
         return 0;
@@ -1565,7 +1565,7 @@ static int exec_opcode(VM *vm, size_t ip_idx, int64_t c, int k_depth) {
 }
 
 static int vm_run(VM *vm) {
-    if (!vm->spc.has_bounds) {
+    if (!vm->space.has_bounds) {
         return 0;
     }
     while (!vm->halted && vm->ip_count > 0) {
@@ -1573,24 +1573,24 @@ static int vm_run(VM *vm) {
         while (i < vm->ip_count && !vm->halted) {
             IP *ip = &vm->ips[i];
             if (!ip->string_mode) {
-                if (ip_skip_ws_and_comments(&vm->spc, ip) != 0) {
+                if (ip_skip_ws_and_comments(&vm->space, ip) != 0) {
                     return 2;
                 }
             }
-            int64_t c = spc_get(&vm->spc, ip->x, ip->y);
+            int64_t c = space_get(&vm->space, ip->x, ip->y);
             if (ip->string_mode) {
                 if (c == '"') {
                     ip->string_mode = 0;
                 } else if (c == 32) {
-                    if (!ip->last_was_spc) {
+                    if (!ip->last_was_space) {
                         ip_push(ip, 32);
-                        ip->last_was_spc = 1;
+                        ip->last_was_space = 1;
                     }
                 } else {
                     ip_push(ip, c);
-                    ip->last_was_spc = 0;
+                    ip->last_was_space = 0;
                 }
-                ip_step_raw(&vm->spc, ip);
+                ip_step_raw(&vm->space, ip);
                 i++;
                 continue;
             }
@@ -1607,7 +1607,7 @@ static int vm_run(VM *vm) {
                 continue;
             }
             ip = &vm->ips[i];
-            ip_step_raw(&vm->spc, ip);
+            ip_step_raw(&vm->space, ip);
             i++;
         }
     }
@@ -1635,18 +1635,18 @@ static int inspect_trailer_fd(int fd, TrailerInfo *info) {
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
     uint64_t fsz = (uint64_t)st.st_size;
     info->total_size = fsz;
-    if (fsz < RJAKFIS_PENIS_SIZE) return 0;
+    if (fsz < RJAKFIS_TRAILER_SIZE) return 0;
 
-    if (lseek(fd, (off_t)(fsz - RJAKFIS_PENIS_SIZE), SEEK_SET) < 0) return -1;
-    unsigned char tr[RJAKFIS_PENIS_SIZE];
-    if (read_exact(fd, tr, RJAKFIS_PENIS_SIZE) != 0) return -1;
+    if (lseek(fd, (off_t)(fsz - RJAKFIS_TRAILER_SIZE), SEEK_SET) < 0) return -1;
+    unsigned char tr[RJAKFIS_TRAILER_SIZE];
+    if (read_exact(fd, tr, RJAKFIS_TRAILER_SIZE) != 0) return -1;
 
-    if (memcmp(tr + 16, RJAKFIS_PENIS, 8) != 0) return 0;
+    if (memcmp(tr + 16, RJAKFIS_MAGIC, 8) != 0) return 0;
 
     uint64_t plen = read_le64(tr);
     uint64_t flags = read_le64(tr + 8);
-    if (plen > fsz - RJAKFIS_PENIS_SIZE) return 0;
-    uint64_t stub_sz = fsz - RJAKFIS_PENIS_SIZE - plen;
+    if (plen > fsz - RJAKFIS_TRAILER_SIZE) return 0;
+    uint64_t stub_sz = fsz - RJAKFIS_TRAILER_SIZE - plen;
     if (stub_sz == 0) return 0;
 
     info->has_payload = 1;
@@ -1730,11 +1730,11 @@ static int cmd_build(const char *argv0, const char *prog_path,
         return 2;
     }
 
-    unsigned char tr[RJAKFIS_PENIS_SIZE];
+    unsigned char tr[RJAKFIS_TRAILER_SIZE];
     write_le64(tr, (uint64_t)prog_len);
-    write_le64(tr + 8, sandbox ? RJAKFIS_FLAG_SHITTESTER : UINT64_C(0));
-    memcpy(tr + 16, RJAKFIS_PENIS, 8);
-    if (write_exact(out_fd, tr, RJAKFIS_PENIS_SIZE) != 0) {
+    write_le64(tr + 8, sandbox ? RJAKFIS_FLAG_SANDBOX : UINT64_C(0));
+    memcpy(tr + 16, RJAKFIS_MAGIC, 8);
+    if (write_exact(out_fd, tr, RJAKFIS_TRAILER_SIZE) != 0) {
         fprintf(stderr, "rjakfis build: trailer write error: %s\n", strerror(errno));
         close(out_fd);
         unlink(tmp_path);
@@ -1762,7 +1762,7 @@ static int cmd_build(const char *argv0, const char *prog_path,
 
     fprintf(stderr, "rjakfis: built '%s' (stub=%llu B, payload=%zu B, total=%llu B%s)\n",
             out_path, (unsigned long long)stub_size, prog_len,
-            (unsigned long long)(stub_size + prog_len + RJAKFIS_PENIS_SIZE),
+            (unsigned long long)(stub_size + prog_len + RJAKFIS_TRAILER_SIZE),
             sandbox ? ", sandboxed" : "");
     free(tmp_path);
     free(prog);
@@ -1796,9 +1796,9 @@ static int cmd_info(const char *path) {
                path,
                (unsigned long long)ti.stub_size,
                (unsigned long long)ti.payload_len,
-               RJAKFIS_PENIS_SIZE,
+               RJAKFIS_TRAILER_SIZE,
                (unsigned long long)ti.total_size,
-               (ti.flags & RJAKFIS_FLAG_SHITTESTER) ? "yes" : "no");
+               (ti.flags & RJAKFIS_FLAG_SANDBOX) ? "yes" : "no");
     }
     return 0;
 }
@@ -1877,7 +1877,7 @@ int main(int argc, char **argv) {
         TrailerInfo ti;
         int rc = inspect_trailer_fd(self_fd, &ti);
         if (rc == 0 && ti.has_payload) {
-            if (ti.payload_len > (uint64_t)MX_SPC_IO_BYTES ||
+            if (ti.payload_len > (uint64_t)MAX_SPACE_IO_BYTES ||
                 lseek(self_fd, (off_t)ti.stub_size, SEEK_SET) < 0) {
                 close(self_fd);
                 die_msg("invalid embedded payload");
@@ -1893,8 +1893,8 @@ int main(int argc, char **argv) {
             close(self_fd);
 
             VM vm;
-            vm_init(&vm, (ti.flags & RJAKFIS_FLAG_SHITTESTER) != 0, argc, argv);
-            spc_load_program(&vm.spc, payload, (size_t)ti.payload_len);
+            vm_init(&vm, (ti.flags & RJAKFIS_FLAG_SANDBOX) != 0, argc, argv);
+            space_load_program(&vm.space, payload, (size_t)ti.payload_len);
             free(payload);
             int exit_rc = vm_run(&vm);
             vm_free(&vm);
@@ -1982,7 +1982,7 @@ int main(int argc, char **argv) {
 
     VM vm;
     vm_init(&vm, sandbox, argc - idx, argv + idx);
-    spc_load_program(&vm.spc, prog, prog_len);
+    space_load_program(&vm.space, prog, prog_len);
     free(prog);
     int exit_rc = vm_run(&vm);
     vm_free(&vm);
