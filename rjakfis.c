@@ -23,7 +23,7 @@ extern char **environ;
 
 #define FUCK_SZ 64
 #define MX_K_DEPTH 64
-#define MX_spc_IO_BYTES (64 * 1024 * 1024)
+#define MX_SPC_IO_BYTES (64 * 1024 * 1024)
 #define MX_STEPS_GUARD_COMMENT 10000000
 
 static void die_msg(const char *msg) {
@@ -104,15 +104,15 @@ static unsigned char *read_file_all(const char *path, size_t *out_len) {
     unsigned char *buf = (unsigned char *)xmalloc(cap + 1);
     for (;;) {
         if (len == cap) {
-            if (cap >= (size_t)MX_spc_IO_BYTES) {
+            if (cap >= (size_t)MX_SPC_IO_BYTES) {
                 free(buf);
                 fclose(fp);
                 errno = EFBIG;
                 return NULL;
             }
-            size_t ncap = cap <= (size_t)MX_spc_IO_BYTES / 2
+            size_t ncap = cap <= (size_t)MX_SPC_IO_BYTES / 2
                           ? cap * 2
-                          : (size_t)MX_spc_IO_BYTES;
+                          : (size_t)MX_SPC_IO_BYTES;
             buf = (unsigned char *)xrealloc(buf, ncap + 1);
             cap = ncap;
         }
@@ -1877,7 +1877,7 @@ int main(int argc, char **argv) {
         TrailerInfo ti;
         int rc = inspect_trailer_fd(self_fd, &ti);
         if (rc == 0 && ti.has_payload) {
-            if (ti.payload_len > (uint64_t)MX_spc_IO_BYTES ||
+            if (ti.payload_len > (uint64_t)MX_SPC_IO_BYTES ||
                 lseek(self_fd, (off_t)ti.stub_size, SEEK_SET) < 0) {
                 close(self_fd);
                 die_msg("invalid embedded payload");
